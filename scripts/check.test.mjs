@@ -131,6 +131,19 @@ test('見出しの終わりと禁止語の違反は不合格', () => {
   rejects(withSection({ points: ['治る'] }), /禁止語/);
 });
 
+test('文章に改行か URL があれば不合格', () => {
+  for (const text of ['前\n後', '前\r後', '前\u2028後']) rejects(withSection({ body: text }), /body に改行/);
+  for (const text of ['https://example.com', 'HTTP://example.com', 'www.example.com', '//example.com', 'www.例え.jp', 'ｈｔｔｐｓ：／／example.com', 'https:\u200b//example.com']) {
+    rejects(withSection({ body: `詳しくは${text}` }), /body に URL/);
+  }
+  rejects(pr({ content: article({ title: '今日の\n話題' }) }), /title に改行/);
+  rejects(withItem({ headline: 'www.example.comと話題' }), /headline に URL/);
+  rejects(withItem({ summary: '前\n後' }), /summary に改行/);
+  rejects(withSection({ heading: 'https://example.com' }), /heading に URL/);
+  rejects(withSection({ points: ['要点', '前\n後'] }), /points に改行/);
+  assert.deepEqual(checkArticle(withSection({ body: 'Claude.ai と Node.js の話。入力/出力の比は 1:2 で、略称は WWW. Web の歴史' })), []);
+});
+
 test('X の投稿 URL 以外は不合格', () => {
   for (const url of [
     'http://x.com/a/status/1',

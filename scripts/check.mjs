@@ -58,6 +58,10 @@ function textErrors(value, key, label) {
   if ([...value].length > MAX_LENGTH[key]) {
     errors.push(`${label}が${MAX_LENGTH[key]}文字を超えている`);
   }
+  if (/[\n\v\f\r\u0085\u2028\u2029]/.test(value)) errors.push(`${label}に改行がある`);
+  const visible = value.normalize('NFKC').replace(/[\p{C}\p{DI}]/gu, ''); // 見えない文字だけを除く
+  // リンクは url と sources に書く。Claude.ai のような名前は使うことがあるので止めない
+  if (/:\/\/|(?:\/\/|www\.)[\p{L}\p{N}]/iu.test(visible)) errors.push(`${label}に URL がある`);
   for (const word of BANNED_WORDS) {
     if (squash(value).includes(word)) errors.push(`${label}に禁止語「${word}」がある`);
   }
