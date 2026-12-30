@@ -30,7 +30,6 @@ export async function latestReview(gh, prNumber, headSha) {
   const comments = await listAll(gh, `/issues/${prNumber}/comments`); // 古い順に届く
   const reviews = comments
     .map((comment) => ({
-      id: comment.id,
       body: comment.body,
       result: readReview(comment, headSha).result,
       edited: comment.user?.login === REVIEWER_LOGIN && comment.created_at !== comment.updated_at,
@@ -52,10 +51,10 @@ export async function publish({ gh, prNumber, trigger, mode, articles, mainSha, 
   if (!isTarget(pr)) return console.log('対象の PR ではないので、何もしない');
   const { sha } = pr.head;
 
-  // 起動したコメント自身が最新の PASS のときだけ進む。FAIL で起動したあとに FAIL が消されても、古い PASS では公開しない
+  // 起動したコメントが PASS で、最新のレビューと同じ文のときだけ進む。FAIL で起動したあとに FAIL が消されても、古い PASS では公開しない
   const isApproved = async () => {
     const review = await latestReview(gh, prNumber, sha);
-    return review?.result === 'pass' && review.id === trigger.id && review.body === trigger.body;
+    return review?.result === 'pass' && review.body === trigger.body;
   };
   if (!(await isApproved())) return console.log('起動したコメントが、最新の版への正式な合格ではないので、公開しない');
 

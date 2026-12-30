@@ -31,7 +31,6 @@ const HIDDEN = [`<script>${HTML}</script>`, `<!--${HTML}-->`, `<template>${HTML}
 const onMain = (article = ARTICLE) => [{ filename: 'articles/2027-01-12.json', content: JSON.stringify(article) }];
 
 const comment = (verdict = 'PASS', over = {}) => ({
-  id: 1,
   body: `AI-NEWS-REVIEW: ${verdict} ${SHA}`,
   user: { login: 'tanno-shota' },
   performed_via_github_app: { id: 1144995, slug: 'chatgpt-codex-connector' },
@@ -144,14 +143,14 @@ test('正式な PASS がなければ公開されない', async () => {
     [comment('PASS'), ...Array(120).fill(comment('PASS', { user: { login: 'someone' } })), comment('FAIL')], // 2ページ目の FAIL
   ]) await nothingHappens({ comments });
 
-  const w = world({ comments: [comment('FAIL'), comment('PASS', { id: 2 }), comment('FAIL', { id: 3, user: { login: 'someone' } })] });
-  await w.publish({ trigger: comment('PASS', { id: 2 }) });
+  const w = world({ comments: [comment('FAIL'), comment('PASS'), comment('FAIL', { user: { login: 'someone' } })] });
+  await w.publish({ trigger: comment('PASS') });
   assert.equal(w.merges().length, 1); // 正式でない FAIL では止まらない
 });
 
 test('新しい FAIL が書き換え・削除されても、古い PASS では公開されない', async () => {
   const later = '2027-01-12T00:05:00Z';
-  const fail = comment('FAIL', { id: 2 });
+  const fail = comment('FAIL');
   await nothingHappens({ comments: [comment(), { ...fail, updated_at: later }] }, { trigger: comment() });
   await nothingHappens({ comments: [comment(), { ...fail, body: '', updated_at: later }] }, { trigger: comment() });
   await nothingHappens({ comments: [comment()] }, { trigger: fail }); // FAIL で起動したあとに消された
