@@ -2,12 +2,17 @@
 // PR の中身は信用できないデータとして扱う。違反の理由に、受け取った文字列をそのまま入れない。
 
 // 文字数の上限（あとで調整する仮の値）
-const MAX_LENGTH = { title: 40, headline: 60, why: 200, reaction: 200 };
+const MAX_LENGTH = { title: 40, headline: 60, summary: 150, heading: 30, body: 300, point: 80 };
+const MAX_ITEM_LENGTH = 1000; // 1つの話題の、概要・見出し・本文・箇条書きの合計
 // 1つでも含まれていたら不合格にする言葉
 const BANNED_WORDS = ['株価', '逮捕', '疑惑', '治る'];
 
 const HEADLINE_ENDINGS = ['と話題', 'と騒がれている', 'と注目'];
-const MAX_ITEMS = 5;
+const MAX_ITEMS = 3;
+const MIN_SECTIONS = 2;
+const MAX_SECTIONS = 4;
+const MAX_POINTS = 5;
+const MAX_SOURCES = 3;
 const RECENT_DAYS = 14;
 
 const BOT_LOGIN = 'paravellum-bot';
@@ -18,6 +23,11 @@ const ARTICLE_PATH = /^articles\/(\d{4}-\d{2}-\d{2})\.json$/;
 const POST_URL = /^https:\/\/x\.com\/[A-Za-z0-9_]{1,15}\/status\/[1-9]\d*$/;
 // 重複の確認用。?s=20 などが付いた URL からも投稿IDを取り出す
 const POST_ID = /^https:\/\/x\.com\/\w{1,15}\/status\/0*([1-9]\d*)(?:[?#].*)?$/;
+// X 以外の引用元。ユーザー名・ポート・IP アドレス・日本語などが入った、行き先を見まちがえやすい URL は通さない
+const SOURCE_URL = /^https:\/\/((?:[a-z0-9-]+\.)+[a-z]{2,})(?:[/?#][\w!#$%&'()*+,./:;=?@[\]~-]*)?$/;
+const MAX_SOURCE_URL_LENGTH = 300;
+// X の投稿は url に書く。短縮 URL は、本当の行き先がわからないので使わない
+const BLOCKED_HOSTS = ['x.com', 'twitter.com', 't.co', 'bit.ly', 'tinyurl.com', 'goo.gl', 'ow.ly', 'buff.ly', 'is.gd', 'lnkd.in'];
 const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/; // GitHub API の日時の形
 const REVIEW_LINE = /^AI-NEWS-REVIEW: (PASS|FAIL) ([0-9a-f]{40})$/;
 
@@ -50,6 +60,57 @@ function textErrors(value, key, label) {
   }
   for (const word of BANNED_WORDS) {
     if (squash(value).includes(word)) errors.push(`${label}に禁止語「${word}」がある`);
+  }
+  return errors;
+}
+
+/** 引用元の URL の違反を返す。なければ null */
+function sourceError(value) {
+  if (typeof value !== 'string') return '文字列ではない';
+  if (value.length > MAX_SOURCE_URL_LENGTH) return `${MAX_SOURCE_URL_LENGTH}文字を超えている`;
+  const host = match(SOURCE_URL, value)?.[1];
+  // xn-- は、英字に似せた別の文字を使ったドメインのことがある
+  if (!host || /(^|\.)xn--/.test(host)) return '使える URL の形ではない';
+  if (BLOCKED_HOSTS.some((blocked) => `.${host}`.endsWith(`.${blocked}`))) return 'X か短縮 URL になっている';
+  return null;
+}
+
+/** 話題1つの、概要・見出しと本文・引用元を調べる */
+function detailErrors(item, label) {
+  const errors = textErrors(item?.summary, 'summary', `${label}summary `);
+  const texts = [item?.summary];
+
+  const sections = Array.isArray(item?.sections) ? item.sections : [];
+  if (sections.length < MIN_SECTIONS || sections.length > MAX_SECTIONS) {
+    errors.push(`${label}sections が${MIN_SECTIONS}〜${MAX_SECTIONS}個の配列ではない`);
+  }
+  sections.slice(0, MAX_SECTIONS).forEach((section, index) => {
+    const name = `${label}${index + 1}個目の見出しの `;
+    const { heading, body, points = [] } = section ?? {};
+    texts.push(heading, body);
+    errors.push(...textErrors(heading, 'heading', `${name}heading `));
+    if (!Array.isArray(points) || points.length > MAX_POINTS) {
+      errors.push(`${name}points が${MAX_POINTS}個までの配列ではない`);
+      return;
+    }
+    // 箇条書きだけの見出しは、本文を空にしてよい
+    if (body !== '' || !points.length) errors.push(...textErrors(body, 'body', `${name}body `));
+    for (const point of points) {
+      texts.push(point);
+      errors.push(...textErrors(point, 'point', `${name}points `));
+    }
+  });
+  const total = texts.reduce((sum, text) => sum + (typeof text === 'string' ? [...text].length : 0), 0);
+  if (total > MAX_ITEM_LENGTH) errors.push(`${label}文章の合計が${MAX_ITEM_LENGTH}文字を超えている`);
+
+  const { sources = [] } = item ?? {};
+  if (!Array.isArray(sources) || sources.length > MAX_SOURCES) {
+    errors.push(`${label}sources が${MAX_SOURCES}個までの配列ではない`);
+  } else {
+    sources.forEach((source, index) => {
+      const error = sourceError(source);
+      if (error) errors.push(`${label}sources の${index + 1}個目が${error}`);
+    });
   }
   return errors;
 }
@@ -110,9 +171,7 @@ export function checkArticle(input) {
   }
   items.slice(0, MAX_ITEMS).forEach((item, index) => {
     const label = `${index + 1}番目の話題の `;
-    for (const key of ['headline', 'why', 'reaction']) {
-      errors.push(...textErrors(item?.[key], key, `${label}${key} `));
-    }
+    errors.push(...textErrors(item?.headline, 'headline', `${label}headline `), ...detailErrors(item, label));
     const headline = item?.headline;
     if (typeof headline === 'string' && !HEADLINE_ENDINGS.some((end) => headline.endsWith(end))) {
       errors.push(`${label}headline の終わりが「${HEADLINE_ENDINGS.join('」「')}」のどれでもない`);
