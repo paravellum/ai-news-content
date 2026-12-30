@@ -46,7 +46,8 @@ export async function watchMessage({ gh, repo, mode, cron, articles, now = new D
     `⚠️ 今日のAIの話題（${shortDate(today)}）は、まだ投稿されていません`,
     `理由：${reason}`,
     ...(prs[0] ? [`PR：https://github.com/${repo}/pull/${prs[0].number}`] : []),
-    ...(cron === LAST_CRON ? ['今日の投稿はお休みになります'] : []),
+    // 記事が公開済みなら、手動で投稿できるので、お休みとは書かない
+    ...(cron === LAST_CRON && !onMain ? ['今日の投稿はお休みになります'] : []),
   ].join('\n');
 }
 

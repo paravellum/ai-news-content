@@ -5,7 +5,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { setTimeout as defaultSleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { checkArticle, readReview } from './check.mjs';
-import { BOT_LOGIN, POSTED_LABEL, SafeError, checkWebhook, githubApi, listAll, postArticle, publishMode, retry, run, tokyoDate } from './post-slack.mjs';
+import { BOT_LOGIN, POSTED_LABEL, SafeError, checkWebhook, githubApi, listAll, postArticle, publishMode, retry, run, sendSlack, tokyoDate } from './post-slack.mjs';
 
 // check.mjs と同じ値
 const REVIEWER_LOGIN = 'tanno-shota';
@@ -45,10 +45,13 @@ export async function latestReview(gh, prNumber, headSha) {
       id: comment.id,
       body: comment.body,
       result: readReview(comment, headSha).result,
-      // 日時は秒までなので、投稿と同じ秒の書き換えは日時ではわからない。レビュー用アプリのコメントはすべて残して比べる
+      // 日時は秒までなので、投稿と同じ秒の書き換えは日時ではわからない。レビュー用アプリのコメントはすべて残して比べる。
+      // ほかのアプリのコメントは除く。アプリの情報がなくて編集されたものは、書き換えで消えたのかもしれないので残す
       byReviewer:
         comment.user?.login === REVIEWER_LOGIN &&
-        (comment.performed_via_github_app?.id === REVIEW_APP_ID || comment.created_at !== comment.updated_at),
+        (comment.performed_via_github_app
+          ? comment.performed_via_github_app.id === REVIEW_APP_ID
+          : comment.created_at !== comment.updated_at),
     }))
     .filter((review) => review.byReviewer);
   // いちばん新しいものが無効なら、書き換えられた FAIL かもしれないので、古い PASS を生き返らせない
@@ -65,8 +68,25 @@ const isTarget = (pr) =>
 /** レビューのコメントで起動したとき。trigger はそのコメント、articles は main の mainSha の時点の記事 */
 export async function publish({ gh, prNumber, trigger, mode, articles, mainSha, webhookUrl, runUrl, now = new Date(), sleep = defaultSleep, ...rest }) {
   const pr = await gh('GET', `/pulls/${prNumber}`);
-  if (!isTarget(pr)) return console.log('対象の PR ではないので、何もしない');
   const { sha } = pr.head;
+  const setStatus = (state, description, target = sha) =>
+    gh('POST', `/statuses/${target}`, {
+      state,
+      context: STATUS,
+      description: [...description].slice(0, 140).join(''), // GitHub の上限
+      target_url: runUrl,
+    });
+
+  // main に入っていない版に success があるのは、前の実行が取り消しに失敗したときだけ。残すと Bot が自分でマージできる。
+  // 版はコメントに書かれた SHA で決める。PR が閉じたり更新されたりしたあとでも、失敗した実行を Re-run すれば取り消せる
+  const reviewed = /^AI-NEWS-REVIEW: (?:PASS|FAIL) ([0-9a-f]{40})/.exec(trigger.body)?.[1];
+  if (reviewed && pr.user?.login === BOT_LOGIN && !(pr.merged && pr.base.ref === 'main')) {
+    const statuses = await gh('GET', `/commits/${reviewed}/statuses?per_page=100`); // 新しい順に届く
+    if (statuses.find((status) => status.context === STATUS)?.state === 'success') {
+      await retry(() => setStatus('error', '前の実行で残った success を取り消した', reviewed), sleep);
+    }
+  }
+  if (!isTarget(pr)) return console.log('対象の PR ではないので、何もしない');
 
   // 起動したコメント自身が、書き換えられずに最新の PASS のままのときだけ進む。
   // FAIL が消されても古い PASS では公開しない（番号で見分ける）。FAIL が PASS に書き換えられても公開しない（文で見分ける）
@@ -93,14 +113,6 @@ export async function publish({ gh, prNumber, trigger, mode, articles, mainSha, 
     }
   }
   const errors = checkArticle({ author: pr.user.login, files, content, recentArticles: articles, now });
-
-  const setStatus = (state, description) =>
-    gh('POST', `/statuses/${sha}`, {
-      state,
-      context: STATUS,
-      description: [...description].slice(0, 140).join(''), // GitHub の上限
-      target_url: runUrl,
-    });
 
   if (errors.length) {
     console.log(`機械チェックで不合格：\n${errors.join('\n')}`);
@@ -135,7 +147,15 @@ export async function publish({ gh, prNumber, trigger, mode, articles, mainSha, 
       // 返事が届かなかっただけで、マージは済んでいることがある
       if (await isMerged().catch(() => false)) break;
       // 待つ間も success を残さない。記事の違反（failure）と区別するため error にする
-      await retry(() => setStatus('error', '合格したが、マージできなかった'), sleep);
+      try {
+        await retry(() => setStatus('error', '合格したが、マージできなかった'), sleep);
+      } catch {
+        const text =
+          `🚨 PR ${prNumber} の合格の印（${STATUS} の success）を、取り消せたか確認できません。` +
+          `PR を閉じて、GitHub の障害が直ったら、この実行を Re-run してください\n${runUrl}`;
+        await sendSlack(webhookUrl, text, rest.fetch).catch(() => {}); // 送れなくても、下のエラーで失敗として終わる
+        throw new SafeError(`${STATUS} の success を取り消せたか確認できない。PR を閉じ、あとでこの実行を Re-run すること`);
+      }
       if (attempt === 3) throw error;
       await sleep(5000);
     }
