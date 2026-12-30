@@ -17,12 +17,16 @@ const REPO = 'paravellum/ai-news-content';
 const WEBHOOK = 'https://hooks.slack.com/services/dummy';
 const PAGE = 'https://www.paravellum.jp/ai-news/2027-01-12/';
 
+const DETAIL = {
+  summary: '新しいAIが公開されたという',
+  sections: [{ heading: '何ができるのか', body: '前より速いという' }, { heading: '使った人の声', body: '期待する声がある' }],
+};
 const ARTICLE = {
   date: '2027-01-12',
   title: '今日のAIの話題',
   items: [
-    { headline: 'A&Bの"新しいAI"が出たと話題', why: '速いという', reaction: '期待する声がある', url: 'https://x.com/a/status/101' },
-    { headline: '動画を作れるAIが出たと注目', why: '簡単だという', reaction: '期待する声がある', url: 'https://x.com/b/status/102' },
+    { headline: 'A&Bの"新しいAI"が出たと話題', ...DETAIL, url: 'https://x.com/a/status/101' },
+    { headline: '動画を作れるAIが出たと注目', ...DETAIL, url: 'https://x.com/b/status/102' },
   ],
 };
 const HTML = '<h2>A&amp;B&#x27;s</h2><h2>A&amp;Bの&quot;新しいAI&quot;が出たと話題</h2>\n<h2>動画を作れるAIが出たと注目</h2>';
@@ -274,7 +278,7 @@ test('対象ではない PR では何もしない', async () => {
 });
 
 test('機械チェックが不合格なら failure と理由が付き、マージされない', async () => {
-  const bad = { ...ARTICLE, items: ARTICLE.items.map((item) => ({ ...item, headline: '株価が動いた', why: '', reaction: '' })) };
+  const bad = { ...ARTICLE, items: ARTICLE.items.map((item) => ({ ...item, headline: '株価が動いた', summary: '', sections: [] })) };
   for (const mode of ['test', 'off']) {
     const w = world({ article: bad });
     await w.publish({ mode });
