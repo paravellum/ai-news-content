@@ -91,8 +91,10 @@ async function pageIsReady(url, headlines, fetch) {
     // 一覧やトップへの転送は、記事が開けたことにしない
     const response = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(20_000) });
     // JSON などがそのまま返ったときも、読める記事が開けたことにしない
-    if (!response.ok || !/^text\/html\b/i.test(response.headers.get('content-type') ?? '')) return false;
-    const page = visibleText(await response.text());
+    if (!response.ok || !/^text\/html\s*(;|$)/i.test(response.headers.get('content-type') ?? '')) return false;
+    const html = await response.text();
+    if (!/<html\b/i.test(html)) return false;
+    const page = visibleText(html);
     return headlines.every((headline) => page.includes(headline));
   } catch {
     return false; // つながらないときは、次の回でもう一度確かめる

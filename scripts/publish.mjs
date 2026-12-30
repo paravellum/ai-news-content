@@ -68,22 +68,25 @@ const isTarget = (pr) =>
 /** レビューのコメントで起動したとき。trigger はそのコメント、articles は main の mainSha の時点の記事 */
 export async function publish({ gh, prNumber, trigger, mode, articles, mainSha, webhookUrl, runUrl, now = new Date(), sleep = defaultSleep, ...rest }) {
   const pr = await gh('GET', `/pulls/${prNumber}`);
-  if (!isTarget(pr)) return console.log('対象の PR ではないので、何もしない');
   const { sha } = pr.head;
-
-  const setStatus = (state, description) =>
-    gh('POST', `/statuses/${sha}`, {
+  const setStatus = (state, description, target = sha) =>
+    gh('POST', `/statuses/${target}`, {
       state,
       context: STATUS,
       description: [...description].slice(0, 140).join(''), // GitHub の上限
       target_url: runUrl,
     });
 
-  // 開いている PR に success があるのは、前の実行が取り消しに失敗したときだけ。残すと Bot が自分でマージできる
-  const statuses = await gh('GET', `/commits/${sha}/statuses?per_page=100`); // 新しい順に届く
-  if (statuses.find((status) => status.context === STATUS)?.state === 'success') {
-    await retry(() => setStatus('error', '前の実行で残った success を取り消した'), sleep);
+  // main に入っていない版に success があるのは、前の実行が取り消しに失敗したときだけ。残すと Bot が自分でマージできる。
+  // 版はコメントに書かれた SHA で決める。PR が閉じたり更新されたりしたあとでも、失敗した実行を Re-run すれば取り消せる
+  const reviewed = /^AI-NEWS-REVIEW: (?:PASS|FAIL) ([0-9a-f]{40})/.exec(trigger.body)?.[1];
+  if (reviewed && pr.user?.login === BOT_LOGIN && !(pr.merged && pr.base.ref === 'main')) {
+    const statuses = await gh('GET', `/commits/${reviewed}/statuses?per_page=100`); // 新しい順に届く
+    if (statuses.find((status) => status.context === STATUS)?.state === 'success') {
+      await retry(() => setStatus('error', '前の実行で残った success を取り消した', reviewed), sleep);
+    }
   }
+  if (!isTarget(pr)) return console.log('対象の PR ではないので、何もしない');
 
   // 起動したコメント自身が、書き換えられずに最新の PASS のままのときだけ進む。
   // FAIL が消されても古い PASS では公開しない（番号で見分ける）。FAIL が PASS に書き換えられても公開しない（文で見分ける）
@@ -147,9 +150,11 @@ export async function publish({ gh, prNumber, trigger, mode, articles, mainSha, 
       try {
         await retry(() => setStatus('error', '合格したが、マージできなかった'), sleep);
       } catch {
-        const text = `🚨 PR ${prNumber} に合格の印（${STATUS} の success）が残っています。PR を閉じてください`;
+        const text =
+          `🚨 PR ${prNumber} の合格の印（${STATUS} の success）を、取り消せたか確認できません。` +
+          `PR を閉じて、GitHub の障害が直ったら、この実行を Re-run してください\n${runUrl}`;
         await sendSlack(webhookUrl, text, rest.fetch).catch(() => {}); // 送れなくても、下のエラーで失敗として終わる
-        throw new SafeError(`${STATUS} の success を取り消せなかった。PR を閉じること`);
+        throw new SafeError(`${STATUS} の success を取り消せたか確認できない。PR を閉じ、あとでこの実行を Re-run すること`);
       }
       if (attempt === 3) throw error;
       await sleep(5000);

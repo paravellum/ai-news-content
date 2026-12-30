@@ -79,12 +79,12 @@ function world(over = {}) {
     if (route === '/commits/fix/pulls') return [{ number: 8, merged_at: 'x', base: { ref: 'main' }, user: { login: 'someone' }, labels: [] }];
     if (route === '/commits/add/pulls') return [{ number: 7, merged_at: 'x', base: { ref: 'main' }, user: { login: 'paravellum-bot' }, labels: w.labels.map((name) => ({ name })) }];
     if (route === '/issues') return w.issues;
-    if (/^\/commits\/\w{40}\/statuses$/.test(route)) return w.statuses ?? [];
+    if (/^\/commits\/\w{40}\/statuses$/.test(route)) return route.includes(SHA) ? (w.statuses ?? []) : [];
     throw new Error(`想定していない読み取り：${path}`);
   };
   w.fetch = async (url, options) => {
-    if (url === PAGE && w.redirect) return options.redirect === 'manual' ? new Response(null, { status: 307 }) : new Response(w.html, { headers: { 'content-type': w.type } });
-    if (url === PAGE) return new Response(w.html, { status: w.status, headers: { 'content-type': w.type } });
+    if (url === PAGE && w.redirect) return options.redirect === 'manual' ? new Response(null, { status: 307 }) : new Response(`<html>${w.html}</html>`, { headers: { 'content-type': w.type } });
+    if (url === PAGE) return new Response(w.raw ?? `<html>${w.html}</html>`, { status: w.status, headers: { 'content-type': w.type } });
     assert.equal(url, WEBHOOK);
     w.slack.push(JSON.parse(options.body).text);
     return new Response('ok', { status: w.slackStatus ?? 200 });
@@ -240,9 +240,9 @@ test('書き込みの返事だけが届かなくても、success を残さず、
 
 test('success を取り消せなかったら Slack に知らせ、次の実行で取り消す', async () => {
   const stuck = world({ mergeFails: true, lostReply: (path, body) => body.state === 'error' });
-  await assert.rejects(stuck.publish(), /取り消せなかった/);
+  await assert.rejects(stuck.publish(), /取り消せたか確認できない/);
   assert.equal(stuck.slack.length, 1);
-  assert.match(stuck.slack[0], /PR 7 に合格の印.*残っています/);
+  assert.match(stuck.slack[0], /PR 7 の合格の印.*Re-run してください\nhttps:\/\/github\.com\/run/);
   assert.equal(stuck.merges().length, 1);
 
   const success = { context: 'article-check', state: 'success' };
@@ -252,6 +252,15 @@ test('success を取り消せなかったら Slack に知らせ、次の実行�
     assert.deepEqual([w.states(), w.merges(), w.slack], [['error'], [], []]);
   }
   await nothingHappens({ comments: [comment('FAIL')], statuses: [{ ...success, state: 'error' }, success] }); // 取り消し済み
+
+  // 閉じた、版が変わった、main 以外にマージされた、のどれでも、Re-run すればコメントに書かれた版の印を取り消す
+  const repo = { full_name: REPO };
+  for (const over of [{ state: 'closed' }, { head: { sha: NEW_SHA, repo } }, { state: 'closed', merged: true, base: { ref: 'dev', repo } }]) {
+    const w = world({ pr: pull(over), statuses: [success] });
+    await w.publish();
+    assert.deepEqual([w.states(), w.writes.length, w.slack], [['error'], 1, []]);
+  }
+  await nothingHappens({ pr: pull({ state: 'closed', merged: true }), statuses: [success] }); // 公開済みの印はそのまま
 });
 
 test('対象ではない PR では何もしない', async () => {
@@ -300,7 +309,7 @@ test('Webhook がなければ、マージする前に止まる', async () => {
 });
 
 test('URL が開けない、見出しがそろわないときは、10分待って投稿せずに失敗する', async () => {
-  for (const over of [{ status: 404 }, { html: '<h1>準備中</h1>' }, { html: HTML.replace('動画', '画像') }, { redirect: true }, { type: 'application/json' }, ...HIDDEN.map((html) => ({ html }))]) {
+  for (const over of [{ status: 404 }, { html: '<h1>準備中</h1>' }, { html: HTML.replace('動画', '画像') }, { redirect: true }, { type: 'application/json' }, { type: 'text/html+json' }, { raw: JSON.stringify(ARTICLE.items.map((item) => item.headline.replaceAll('"', '&quot;'))) }, ...HIDDEN.map((html) => ({ html }))]) {
     const w = world(over);
     await assert.rejects(w.repost(), SafeError);
     assert.equal(w.time, 10 * 60 * 1000);
