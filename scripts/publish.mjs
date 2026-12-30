@@ -25,18 +25,32 @@ export function readArticles(root = new URL('../', import.meta.url)) {
     .map((name) => ({ filename: `articles/${name}`, content: readFileSync(new URL(`articles/${name}`, root), 'utf8') }));
 }
 
+// 読んでいる途中でコメントが消えるとページがずれ、読み飛ばすことがある。2ページ以上なら2回読んで比べる
+async function listComments(gh, prNumber) {
+  const read = () => listAll(gh, `/issues/${prNumber}/comments`); // 古い順に届く
+  const comments = await read();
+  const ids = (list) => list.map((comment) => comment.id).join();
+  if (comments.length >= 100 && ids(await read()) !== ids(comments)) {
+    throw new SafeError('コメントを読んでいる間に、一覧が変わった');
+  }
+  return comments;
+}
+
 /** 正式なレビューのうち、いちばん新しいもの。なければ undefined */
 export async function latestReview(gh, prNumber, headSha) {
-  const comments = await listAll(gh, `/issues/${prNumber}/comments`); // 古い順に届く
-  const reviews = comments
+  const reviews = (await listComments(gh, prNumber))
     .map((comment) => ({
       body: comment.body,
       result: readReview(comment, headSha).result,
-      edited: comment.user?.login === REVIEWER_LOGIN && comment.created_at !== comment.updated_at,
+      // 日時は秒までなので、投稿と同じ秒の書き換えは日時ではわからない。アプリのコメントはすべて残して比べる
+      byReviewer:
+        comment.user?.login === REVIEWER_LOGIN &&
+        (Boolean(comment.performed_via_github_app) || comment.created_at !== comment.updated_at),
     }))
-    .filter((review) => review.edited || review.result !== 'invalid');
-  // 新しい FAIL が書き換えられて無効になったときに、古い PASS を生き返らせない
-  return reviews.at(-1)?.edited ? undefined : reviews.at(-1);
+    .filter((review) => review.byReviewer);
+  // いちばん新しいものが無効なら、書き換えられた FAIL かもしれないので、古い PASS を生き返らせない
+  const latest = reviews.at(-1);
+  return latest?.result === 'invalid' ? undefined : latest;
 }
 
 const isTarget = (pr) =>
@@ -65,14 +79,16 @@ export async function publish({ gh, prNumber, trigger, mode, articles, mainSha, 
 
   // 途中で PR が更新されてもずれないように、ファイルの一覧も中身も SHA を指定して読む
   const { files = [] } = await gh('GET', `/compare/${mainSha}...${sha}`);
-  const blob = files.length === 1 && files[0].status === 'added' ? await gh('GET', `/git/blobs/${files[0].sha}`) : null;
-  const content = blob && Buffer.from(blob.content, 'base64').toString('utf8');
-  const errors = checkArticle({ author: pr.user.login, files, content, recentArticles: articles, now });
-  // シンボリックリンクなどは、チェックした中身と main で読める中身が変わる
-  const { tree } = await gh('GET', `/git/trees/${sha}?recursive=1`);
-  if (blob && !tree.some((entry) => entry.path === files[0].filename && entry.mode === '100644' && entry.sha === files[0].sha)) {
-    errors.push('記事が通常のファイルではない');
+  let content = null;
+  if (files.length === 1 && files[0].status === 'added') {
+    const [{ filename, sha: blobSha }] = files;
+    // シンボリックリンクなどは、チェックした中身と main で読める中身が変わるので、通常のファイルだけを読む
+    const { tree } = await gh('GET', `/git/trees/${sha}?recursive=1`);
+    if (tree.some((entry) => entry.path === filename && entry.mode === '100644' && entry.sha === blobSha)) {
+      content = Buffer.from((await gh('GET', `/git/blobs/${blobSha}`)).content, 'base64').toString('utf8');
+    }
   }
+  const errors = checkArticle({ author: pr.user.login, files, content, recentArticles: articles, now });
 
   const setStatus = (state, description) =>
     gh('POST', `/statuses/${sha}`, {
@@ -99,16 +115,21 @@ export async function publish({ gh, prNumber, trigger, mode, articles, mainSha, 
     // 先に印が付いていると、投稿も見張りも止まってしまう
     if (latest.labels.some((label) => label.name === POSTED_LABEL)) throw new SafeError(`公開の前から ${POSTED_LABEL} が付いている`);
   };
+  // success は PR ではなくコミットに付く。main 以外にマージされたときも取り消せるように、マージ先まで確かめる
+  const isMerged = async () => {
+    const latest = await gh('GET', `/pulls/${prNumber}`);
+    return latest.merged && latest.head.sha === sha && latest.base.ref === 'main';
+  };
   for (let attempt = 1; ; attempt++) {
     await confirm();
     try {
       await setStatus('success', '機械チェックとレビューに合格');
       await gh('PUT', `/pulls/${prNumber}/merge`, { sha });
-      break;
+      if (await isMerged()) break;
+      throw new SafeError('main へのマージを確認できない');
     } catch (error) {
       // 返事が届かなかっただけで、マージは済んでいることがある
-      const latest = await gh('GET', `/pulls/${prNumber}`).catch(() => null);
-      if (latest?.merged && latest.head.sha === sha) break;
+      if (await isMerged().catch(() => false)) break;
       // 待つ間も success を残さない。記事の違反（failure）と区別するため error にする
       await retry(() => setStatus('error', '合格したが、マージできなかった'), sleep);
       if (attempt === 3) throw error;

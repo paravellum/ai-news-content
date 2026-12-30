@@ -154,7 +154,36 @@ test('新しい FAIL が書き換え・削除されても、古い PASS では�
   await nothingHappens({ comments: [comment(), { ...fail, updated_at: later }] }, { trigger: comment() });
   await nothingHappens({ comments: [comment(), { ...fail, body: '', updated_at: later }] }, { trigger: comment() });
   await nothingHappens({ comments: [comment()] }, { trigger: fail }); // FAIL で起動したあとに消された
-  await nothingHappens({ comments: [comment()] }, { trigger: comment('FAIL') }); // 投稿と同じ秒に書き換えられた
+  // 投稿と同じ秒に書き換えられ、日時では編集とわからない
+  await nothingHappens({ comments: [comment(), comment('FAIL', { body: '取り消し' })] }, { trigger: comment() });
+
+  // レビュー役の人が手で書いたコメントでは止まらない
+  const w = world({ comments: [comment(), comment('', { body: '確認しました', performed_via_github_app: null })] });
+  await w.publish({ trigger: comment() });
+  assert.equal(w.merges().length, 1);
+});
+
+test('コメントを読んでいる間に一覧がずれたら公開されない', async () => {
+  const others = Array.from({ length: 99 }, (_, i) => comment('PASS', { id: 100 + i, user: { login: 'someone' } }));
+  const w = world({ comments: [...others, comment('PASS', { id: 1 }), comment('FAIL', { id: 2 })] });
+  let done = false;
+  w.onCall = (method, path) => {
+    if (!done && path.includes('/comments?') && path.endsWith('&page=2')) { done = true; w.comments.shift(); } // FAIL が1ページ目に移る
+  };
+  await assert.rejects(w.publish({ trigger: comment() }), /一覧が変わった/);
+  assert.deepEqual([w.writes, w.slack], [[], []]);
+});
+
+test('main 以外にマージされたら、success を取り消して投稿しない', async () => {
+  for (const lost of [false, true]) {
+    const w = world({ lostReply: (path) => lost && path.endsWith('/merge') });
+    const base = { ref: 'dev', repo: { full_name: REPO } };
+    w.onCall = (method, path) => { if (path.endsWith('/merge')) w.pr = pull({ base, merged: lost, state: lost ? 'closed' : 'open' }); };
+    await assert.rejects(w.publish(), SafeError);
+    assert.deepEqual(w.states(), ['success', 'error']);
+    assert.equal(w.merges().length, 1);
+    assert.equal(w.slack.length, 0);
+  }
 });
 
 test('PASS のあとに PR が更新されたら公開されない', async () => {
