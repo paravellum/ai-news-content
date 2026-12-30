@@ -1,0 +1,48 @@
+# 今日の記事がまだ Slack に投稿されていなければ、理由を知らせる。
+name: watch
+
+on:
+  schedule: # UTC で書く。遅れて動くことがあるので、どちらの回かは cron の文字で見分ける
+    - cron: '47 0 * * *' # 日本時間 09:47
+    - cron: '47 3 * * *' # 日本時間 12:47。変えるときは scripts/watch.mjs の LAST_CRON も変える
+
+permissions: {}
+
+jobs:
+  watch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # publish.yml と同じ列に並ぶ。公開の途中を「失敗」と見まちがえないため
+    concurrency:
+      group: publish
+      queue: max
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      statuses: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: 投稿されたかを確かめる
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          PUBLISH_MODE: ${{ vars.PUBLISH_MODE }}
+          CRON: ${{ github.event.schedule }}
+        run: node scripts/watch.mjs
+
+      - name: 見張りの失敗を Slack に知らせる
+        if: failure()
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          PUBLISH_MODE: ${{ vars.PUBLISH_MODE }}
+        run: |
+          case "$PUBLISH_MODE" in test | prod) ;; *) exit 0 ;; esac
+          curl --silent --fail --output /dev/null --max-time 30 \
+            --header 'Content-Type: application/json' \
+            --data "{\"text\":\"⚠️ AIの話題が投稿されたかを確認できませんでした\n${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}\"}" \
+            "$SLACK_WEBHOOK_URL"
