@@ -31,6 +31,7 @@ const HIDDEN = [`<script>${HTML}</script>`, `<!--${HTML}-->`, `<template>${HTML}
 const onMain = (article = ARTICLE) => [{ filename: 'articles/2027-01-12.json', content: JSON.stringify(article) }];
 
 const comment = (verdict = 'PASS', over = {}) => ({
+  id: 1,
   body: `AI-NEWS-REVIEW: ${verdict} ${SHA}`,
   user: { login: 'tanno-shota' },
   performed_via_github_app: { id: 1144995, slug: 'chatgpt-codex-connector' },
@@ -150,17 +151,22 @@ test('正式な PASS がなければ公開されない', async () => {
 
 test('新しい FAIL が書き換え・削除されても、古い PASS では公開されない', async () => {
   const later = '2027-01-12T00:05:00Z';
-  const fail = comment('FAIL');
+  const fail = comment('FAIL', { id: 2 });
   await nothingHappens({ comments: [comment(), { ...fail, updated_at: later }] }, { trigger: comment() });
   await nothingHappens({ comments: [comment(), { ...fail, body: '', updated_at: later }] }, { trigger: comment() });
   await nothingHappens({ comments: [comment()] }, { trigger: fail }); // FAIL で起動したあとに消された
   // 投稿と同じ秒に書き換えられ、日時では編集とわからない
-  await nothingHappens({ comments: [comment(), comment('FAIL', { body: '取り消し' })] }, { trigger: comment() });
+  await nothingHappens({ comments: [comment(), { ...fail, body: '取り消し' }] }, { trigger: comment() });
+  for (const trigger of [comment(), fail]) {
+    await nothingHappens({ comments: [comment(), comment('PASS', { id: 2 })] }, { trigger }); // FAIL が PASS と同じ文に書き換えられた
+  }
 
-  // レビュー役の人が手で書いたコメントでは止まらない
-  const w = world({ comments: [comment(), comment('', { body: '確認しました', performed_via_github_app: null })] });
-  await w.publish({ trigger: comment() });
-  assert.equal(w.merges().length, 1);
+  // レビュー役の人が、手やほかのアプリで書いたコメントでは止まらない
+  for (const app of [null, { id: 1, slug: 'other' }]) {
+    const w = world({ comments: [comment(), comment('', { id: 2, body: '確認しました', performed_via_github_app: app })] });
+    await w.publish({ trigger: comment() });
+    assert.equal(w.merges().length, 1);
+  }
 });
 
 test('コメントを読んでいる間に一覧がずれたら公開されない', async () => {

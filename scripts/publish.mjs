@@ -7,7 +7,9 @@ import { fileURLToPath } from 'node:url';
 import { checkArticle, readReview } from './check.mjs';
 import { BOT_LOGIN, POSTED_LABEL, SafeError, checkWebhook, githubApi, listAll, postArticle, publishMode, retry, run, tokyoDate } from './post-slack.mjs';
 
-const REVIEWER_LOGIN = 'tanno-shota'; // check.mjs と同じ値
+// check.mjs と同じ値
+const REVIEWER_LOGIN = 'tanno-shota';
+const REVIEW_APP_ID = 1144995;
 const STATUS = 'article-check';
 const articlePath = (date) => `articles/${date}.json`;
 
@@ -40,12 +42,13 @@ async function listComments(gh, prNumber) {
 export async function latestReview(gh, prNumber, headSha) {
   const reviews = (await listComments(gh, prNumber))
     .map((comment) => ({
+      id: comment.id,
       body: comment.body,
       result: readReview(comment, headSha).result,
-      // 日時は秒までなので、投稿と同じ秒の書き換えは日時ではわからない。アプリのコメントはすべて残して比べる
+      // 日時は秒までなので、投稿と同じ秒の書き換えは日時ではわからない。レビュー用アプリのコメントはすべて残して比べる
       byReviewer:
         comment.user?.login === REVIEWER_LOGIN &&
-        (Boolean(comment.performed_via_github_app) || comment.created_at !== comment.updated_at),
+        (comment.performed_via_github_app?.id === REVIEW_APP_ID || comment.created_at !== comment.updated_at),
     }))
     .filter((review) => review.byReviewer);
   // いちばん新しいものが無効なら、書き換えられた FAIL かもしれないので、古い PASS を生き返らせない
@@ -65,10 +68,11 @@ export async function publish({ gh, prNumber, trigger, mode, articles, mainSha, 
   if (!isTarget(pr)) return console.log('対象の PR ではないので、何もしない');
   const { sha } = pr.head;
 
-  // 起動したコメントが PASS で、最新のレビューと同じ文のときだけ進む。FAIL で起動したあとに FAIL が消されても、古い PASS では公開しない
+  // 起動したコメント自身が、書き換えられずに最新の PASS のままのときだけ進む。
+  // FAIL が消されても古い PASS では公開しない（番号で見分ける）。FAIL が PASS に書き換えられても公開しない（文で見分ける）
   const isApproved = async () => {
     const review = await latestReview(gh, prNumber, sha);
-    return review?.result === 'pass' && review.body === trigger.body;
+    return review?.result === 'pass' && review.id === trigger.id && review.body === trigger.body;
   };
   if (!(await isApproved())) return console.log('起動したコメントが、最新の版への正式な合格ではないので、公開しない');
 
