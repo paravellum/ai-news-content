@@ -53,7 +53,7 @@ const pull = (over = {}) => ({
 
 // ネットワークの代わり。書き込みはすべて writes に残る
 function world(over = {}) {
-  const w = { pr: pull(), comments: [comment()], labels: [], article: ARTICLE, status: 200, html: HTML, writes: [], slack: [], time: 0, ...over };
+  const w = { pr: pull(), comments: [comment()], labels: [], article: ARTICLE, status: 200, type: 'text/html; charset=utf-8', html: HTML, writes: [], slack: [], time: 0, ...over };
   w.gh = async (method, path, body) => {
     w.onCall?.(method, path, body);
     if (method !== 'GET') {
@@ -79,12 +79,12 @@ function world(over = {}) {
     if (route === '/commits/fix/pulls') return [{ number: 8, merged_at: 'x', base: { ref: 'main' }, user: { login: 'someone' }, labels: [] }];
     if (route === '/commits/add/pulls') return [{ number: 7, merged_at: 'x', base: { ref: 'main' }, user: { login: 'paravellum-bot' }, labels: w.labels.map((name) => ({ name })) }];
     if (route === '/issues') return w.issues;
-    if (route === `/commits/${SHA}/statuses`) return w.statuses ?? [];
+    if (/^\/commits\/\w{40}\/statuses$/.test(route)) return w.statuses ?? [];
     throw new Error(`想定していない読み取り：${path}`);
   };
   w.fetch = async (url, options) => {
-    if (url === PAGE && w.redirect) return options.redirect === 'manual' ? new Response(null, { status: 307 }) : new Response(w.html);
-    if (url === PAGE) return new Response(w.html, { status: w.status });
+    if (url === PAGE && w.redirect) return options.redirect === 'manual' ? new Response(null, { status: 307 }) : new Response(w.html, { headers: { 'content-type': w.type } });
+    if (url === PAGE) return new Response(w.html, { status: w.status, headers: { 'content-type': w.type } });
     assert.equal(url, WEBHOOK);
     w.slack.push(JSON.parse(options.body).text);
     return new Response('ok', { status: w.slackStatus ?? 200 });
@@ -162,11 +162,14 @@ test('新しい FAIL が書き換え・削除されても、古い PASS では�
   }
 
   // レビュー役の人が、手やほかのアプリで書いたコメントでは止まらない
-  for (const app of [null, { id: 1, slug: 'other' }]) {
-    const w = world({ comments: [comment(), comment('', { id: 2, body: '確認しました', performed_via_github_app: app })] });
+  const other = { id: 2, body: '確認しました', performed_via_github_app: { id: 1, slug: 'other' } };
+  for (const over of [{ ...other, performed_via_github_app: null }, other, { ...other, updated_at: later }]) {
+    const w = world({ comments: [comment(), comment('', over)] });
     await w.publish({ trigger: comment() });
     assert.equal(w.merges().length, 1);
   }
+  // アプリの情報がなくて編集されたものは、FAIL が書き換えられたのかもしれないので止まる
+  await nothingHappens({ comments: [comment(), comment('', { ...other, performed_via_github_app: null, updated_at: later })] }, { trigger: comment() });
 });
 
 test('コメントを読んでいる間に一覧がずれたら公開されない', async () => {
@@ -235,6 +238,22 @@ test('書き込みの返事だけが届かなくても、success を残さず、
   assert.equal(merged.slack.length, 1);
 });
 
+test('success を取り消せなかったら Slack に知らせ、次の実行で取り消す', async () => {
+  const stuck = world({ mergeFails: true, lostReply: (path, body) => body.state === 'error' });
+  await assert.rejects(stuck.publish(), /取り消せなかった/);
+  assert.equal(stuck.slack.length, 1);
+  assert.match(stuck.slack[0], /PR 7 に合格の印.*残っています/);
+  assert.equal(stuck.merges().length, 1);
+
+  const success = { context: 'article-check', state: 'success' };
+  for (const [over, mode] of [[{ comments: [comment('FAIL')] }, 'test'], [{}, 'off']]) {
+    const w = world({ ...over, statuses: [success] });
+    await w.publish({ mode });
+    assert.deepEqual([w.states(), w.merges(), w.slack], [['error'], [], []]);
+  }
+  await nothingHappens({ comments: [comment('FAIL')], statuses: [{ ...success, state: 'error' }, success] }); // 取り消し済み
+});
+
 test('対象ではない PR では何もしない', async () => {
   for (const over of [
     { state: 'closed' },
@@ -281,7 +300,7 @@ test('Webhook がなければ、マージする前に止まる', async () => {
 });
 
 test('URL が開けない、見出しがそろわないときは、10分待って投稿せずに失敗する', async () => {
-  for (const over of [{ status: 404 }, { html: '<h1>準備中</h1>' }, { html: HTML.replace('動画', '画像') }, { redirect: true }, ...HIDDEN.map((html) => ({ html }))]) {
+  for (const over of [{ status: 404 }, { html: '<h1>準備中</h1>' }, { html: HTML.replace('動画', '画像') }, { redirect: true }, { type: 'application/json' }, ...HIDDEN.map((html) => ({ html }))]) {
     const w = world(over);
     await assert.rejects(w.repost(), SafeError);
     assert.equal(w.time, 10 * 60 * 1000);
@@ -397,6 +416,7 @@ test('見張りは、状況に合う理由を1つ選ぶ', async () => {
 
   assert.doesNotMatch(await watch({ issues: [] }), /お休み/);
   assert.match(await watch({ issues: [] }, { cron: LAST_CRON }), /お休み/);
+  assert.doesNotMatch(await watch({ issues: [prItem()] }, { cron: LAST_CRON, articles: onMain() }), /お休み/); // 手動で投稿できる
   const yaml = readFileSync(new URL('../.github/workflows/watch.yml', import.meta.url), 'utf8');
   assert.ok(yaml.includes(`- cron: '${LAST_CRON}'`));
 });

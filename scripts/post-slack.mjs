@@ -90,7 +90,8 @@ async function pageIsReady(url, headlines, fetch) {
   try {
     // 一覧やトップへの転送は、記事が開けたことにしない
     const response = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(20_000) });
-    if (!response.ok) return false;
+    // JSON などがそのまま返ったときも、読める記事が開けたことにしない
+    if (!response.ok || !/^text\/html\b/i.test(response.headers.get('content-type') ?? '')) return false;
     const page = visibleText(await response.text());
     return headlines.every((headline) => page.includes(headline));
   } catch {
