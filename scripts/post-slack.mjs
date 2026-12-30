@@ -66,6 +66,10 @@ const decodeHtml = (html) =>
     return code <= 0x10ffff ? String.fromCodePoint(code) : whole;
   });
 
+// 画面に出る文字だけを残す（コメント、埋め込みデータ、meta などの中の見出しは数えない）
+const visibleText = (html) =>
+  oneLine(decodeHtml(html.replace(/<!--[\s\S]*?-->|<(script|style|template|head)\b[\s\S]*?<\/\1\s*>|<[^>]*>/gi, '')));
+
 function headlinesOf(article) {
   const items = Array.isArray(article?.items) ? article.items : [];
   const headlines = items.map((item) => (typeof item?.headline === 'string' ? oneLine(item.headline) : ''));
@@ -87,9 +91,7 @@ async function pageIsReady(url, headlines, fetch) {
     // 一覧やトップへの転送は、記事が開けたことにしない
     const response = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(20_000) });
     if (!response.ok) return false;
-    // 画面に出ない埋め込みデータの中の見出しは数えない
-    const html = (await response.text()).replace(/<script\b[\s\S]*?<\/script\s*>/gi, ' ');
-    const page = oneLine(decodeHtml(html));
+    const page = visibleText(await response.text());
     return headlines.every((headline) => page.includes(headline));
   } catch {
     return false; // つながらないときは、次の回でもう一度確かめる
@@ -117,17 +119,25 @@ export async function sendSlack(webhookUrl, text, fetch = globalThis.fetch) {
   if (!ok) throw new SafeError('Slack に送れたことを確認できなかった');
 }
 
-/** 記事ページを確かめて Slack に投稿し、PR に印を付ける。印があれば何もしない */
-export async function postArticle({ gh, webhookUrl, date, article, prNumber, fetch = globalThis.fetch, sleep = defaultSleep, clock = Date.now }) {
-  const labels = await listAll(gh, `/issues/${prNumber}/labels`);
-  if (labels.some((label) => label.name === POSTED_LABEL)) return console.log('投稿済みなので、何もしない');
+/** 記事ページを確かめて Slack に投稿し、PR に印を付ける。印があれば何もしない。content は記事ファイルの中身 */
+export async function postArticle({ gh, webhookUrl, date, content, prNumber, fetch = globalThis.fetch, sleep = defaultSleep, clock = Date.now }) {
+  const isPosted = async () => (await listAll(gh, `/issues/${prNumber}/labels`)).some((label) => label.name === POSTED_LABEL);
+  if (await isPosted()) return console.log('投稿済みなので、何もしない');
 
+  const article = JSON.parse(content);
   const headlines = headlinesOf(article);
   const deadline = clock() + WAIT_MS;
   while (!(await pageIsReady(articleUrl(date), headlines, fetch))) {
     if (clock() + INTERVAL_MS > deadline) throw new SafeError('記事ページが開けないか、見出しが見つからない。投稿しない');
     await sleep(INTERVAL_MS);
   }
+
+  // 待っている間に、人が記事を直した・取り下げた・投稿済みにしたときは投稿しない
+  const current = await gh('GET', `/contents/articles/${date}.json?ref=main`);
+  if (Buffer.from(current.content, 'base64').toString('utf8') !== content) {
+    throw new SafeError('待っている間に main の記事が変わったので、投稿しない');
+  }
+  if (await isPosted()) return console.log('待っている間に投稿済みになったので、何もしない');
 
   await sendSlack(webhookUrl, slackText(date, article), fetch);
   console.log('Slack に投稿した');

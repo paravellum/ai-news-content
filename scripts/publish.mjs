@@ -5,8 +5,9 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { setTimeout as defaultSleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { checkArticle, readReview } from './check.mjs';
-import { BOT_LOGIN, SafeError, checkWebhook, githubApi, listAll, postArticle, publishMode, retry, run, tokyoDate } from './post-slack.mjs';
+import { BOT_LOGIN, POSTED_LABEL, SafeError, checkWebhook, githubApi, listAll, postArticle, publishMode, retry, run, tokyoDate } from './post-slack.mjs';
 
+const REVIEWER_LOGIN = 'tanno-shota'; // check.mjs と同じ値
 const STATUS = 'article-check';
 const articlePath = (date) => `articles/${date}.json`;
 
@@ -24,10 +25,19 @@ export function readArticles(root = new URL('../', import.meta.url)) {
     .map((name) => ({ filename: `articles/${name}`, content: readFileSync(new URL(`articles/${name}`, root), 'utf8') }));
 }
 
-/** 正式なレビューのうち、いちばん新しいものの結果。なければ undefined */
+/** 正式なレビューのうち、いちばん新しいもの。なければ undefined */
 export async function latestReview(gh, prNumber, headSha) {
   const comments = await listAll(gh, `/issues/${prNumber}/comments`); // 古い順に届く
-  return comments.map((comment) => readReview(comment, headSha).result).filter((result) => result !== 'invalid').at(-1);
+  const reviews = comments
+    .map((comment) => ({
+      id: comment.id,
+      body: comment.body,
+      result: readReview(comment, headSha).result,
+      edited: comment.user?.login === REVIEWER_LOGIN && comment.created_at !== comment.updated_at,
+    }))
+    .filter((review) => review.edited || review.result !== 'invalid');
+  // 新しい FAIL が書き換えられて無効になったときに、古い PASS を生き返らせない
+  return reviews.at(-1)?.edited ? undefined : reviews.at(-1);
 }
 
 const isTarget = (pr) =>
@@ -36,29 +46,18 @@ const isTarget = (pr) =>
   pr.base.ref === 'main' &&
   pr.head.repo?.full_name === pr.base.repo.full_name;
 
-async function merge(gh, prNumber, sha, confirm, sleep) {
-  for (let attempt = 1; ; attempt++) {
-    try {
-      return await gh('PUT', `/pulls/${prNumber}/merge`, { sha });
-    } catch (error) {
-      // 返事が届かなかっただけで、マージは済んでいることがある
-      const pr = await gh('GET', `/pulls/${prNumber}`);
-      if (pr.merged && pr.head.sha === sha) return;
-      if (attempt === 3) throw error;
-      await sleep(5000); // 付けたばかりの success が、まだ反映されていないことがある
-      await confirm();
-    }
-  }
-}
-
-/** レビューのコメントで起動したとき。articles は、main の mainSha の時点の記事 */
-export async function publish({ gh, prNumber, mode, articles, mainSha, webhookUrl, runUrl, now = new Date(), sleep = defaultSleep, ...rest }) {
+/** レビューのコメントで起動したとき。trigger はそのコメント、articles は main の mainSha の時点の記事 */
+export async function publish({ gh, prNumber, trigger, mode, articles, mainSha, webhookUrl, runUrl, now = new Date(), sleep = defaultSleep, ...rest }) {
   const pr = await gh('GET', `/pulls/${prNumber}`);
   if (!isTarget(pr)) return console.log('対象の PR ではないので、何もしない');
   const { sha } = pr.head;
 
-  const review = await latestReview(gh, prNumber, sha);
-  if (review !== 'pass') return console.log('最新の版への正式な合格がないので、公開しない');
+  // 起動したコメント自身が最新の PASS のときだけ進む。FAIL で起動したあとに FAIL が消されても、古い PASS では公開しない
+  const isApproved = async () => {
+    const review = await latestReview(gh, prNumber, sha);
+    return review?.result === 'pass' && review.id === trigger.id && review.body === trigger.body;
+  };
+  if (!(await isApproved())) return console.log('起動したコメントが、最新の版への正式な合格ではないので、公開しない');
 
   const date = tokyoDate(now);
   if (articles.some((article) => article.filename === articlePath(date))) {
@@ -97,21 +96,28 @@ export async function publish({ gh, prNumber, mode, articles, mainSha, webhookUr
     const latest = await gh('GET', `/pulls/${prNumber}`);
     const main = await gh('GET', '/git/ref/heads/main');
     const same = isTarget(latest) && latest.head.sha === sha && main.object.sha === mainSha;
-    if (!same || (await latestReview(gh, prNumber, sha)) !== 'pass') {
-      throw new SafeError('確認している間に状況が変わったので、公開しない');
-    }
+    if (!same || !(await isApproved())) throw new SafeError('確認している間に状況が変わったので、公開しない');
+    // 先に印が付いていると、投稿も見張りも止まってしまう
+    if (latest.labels.some((label) => label.name === POSTED_LABEL)) throw new SafeError(`公開の前から ${POSTED_LABEL} が付いている`);
   };
-  await confirm();
-  try {
-    await setStatus('success', '機械チェックとレビューに合格');
-    await merge(gh, prNumber, sha, confirm, sleep);
-  } catch (error) {
-    // success を残さない。記事の違反（failure）と区別するため error にする
-    await retry(() => setStatus('error', '合格したが、マージできなかった'), sleep);
-    throw error;
+  for (let attempt = 1; ; attempt++) {
+    await confirm();
+    try {
+      await setStatus('success', '機械チェックとレビューに合格');
+      await gh('PUT', `/pulls/${prNumber}/merge`, { sha });
+      break;
+    } catch (error) {
+      // 返事が届かなかっただけで、マージは済んでいることがある
+      const latest = await gh('GET', `/pulls/${prNumber}`).catch(() => null);
+      if (latest?.merged && latest.head.sha === sha) break;
+      // 待つ間も success を残さない。記事の違反（failure）と区別するため error にする
+      await retry(() => setStatus('error', '合格したが、マージできなかった'), sleep);
+      if (attempt === 3) throw error;
+      await sleep(5000);
+    }
   }
   console.log('マージした');
-  await postArticle({ gh, webhookUrl, date, article: JSON.parse(content), prNumber, sleep, ...rest });
+  await postArticle({ gh, webhookUrl, date, content, prNumber, sleep, ...rest });
 }
 
 /** その日の記事を出した Bot の PR。記事をあとから人が直していても、もとの PR までさかのぼる */
@@ -135,7 +141,7 @@ export async function repost({ gh, date, mode, articles, ...rest }) {
   if (!file) throw new SafeError('その日の記事が main にない');
   const pr = await findArticlePr(gh, date);
   if (!pr) throw new SafeError('その日の記事を出した Bot の PR が見つからない');
-  await postArticle({ gh, date, article: JSON.parse(file.content), prNumber: pr.number, ...rest });
+  await postArticle({ gh, date, content: file.content, prNumber: pr.number, ...rest });
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
@@ -152,6 +158,6 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     if (env.GITHUB_EVENT_NAME === 'workflow_dispatch') return repost({ ...shared, date: event.inputs.date });
     const runUrl = `${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/actions/runs/${env.GITHUB_RUN_ID}`;
     const mainSha = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
-    return publish({ ...shared, prNumber: event.issue.number, mainSha, runUrl });
+    return publish({ ...shared, prNumber: event.issue.number, trigger: event.comment, mainSha, runUrl });
   });
 }

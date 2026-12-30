@@ -8,10 +8,10 @@ export const LAST_CRON = '47 3 * * *'; // 日本時間 12:47。watch.yml と同�
 async function findReason(gh, today, onMain, prs, issues) {
   if (onMain) return '公開後の投稿に失敗（Slack に出ていないことを確かめてから、publish.yml を日付指定で手動実行してください）';
 
-  // 話題なしのあとに PR を出し直していれば、PR のほうを見る
+  // 話題なしのあとに PR を出していれば、PR のほうを見る
   const latest = prs[0]; // 新しい順に届く
   const noNews = issues.some(
-    (issue) => issue.title === `no-news ${today}` && (issue.state === 'open' || !latest || issue.created_at > latest.created_at),
+    (issue) => issue.title === `no-news ${today}` && (!latest || issue.created_at > latest.created_at),
   );
   if (noNews) return '話題なし（使える話題が見つかりませんでした）';
   if (!latest) return 'Bot が動いていない（今日の PR も、話題なしの報告もありません）';
@@ -19,7 +19,7 @@ async function findReason(gh, today, onMain, prs, issues) {
   const { head } = await gh('GET', `/pulls/${latest.number}`);
   const review = await latestReview(gh, latest.number, head.sha);
   if (!review) return 'レビューが来ていない';
-  if (review === 'fail') return 'レビュー不合格';
+  if (review.result === 'fail') return 'レビュー不合格';
 
   const statuses = await gh('GET', `/commits/${head.sha}/statuses?per_page=100`); // 新しい順に届く
   const check = statuses.find((status) => status.context === 'article-check' && status.creator?.login === 'github-actions[bot]');
@@ -37,9 +37,9 @@ export async function watchMessage({ gh, repo, mode, cron, articles, now = new D
   const prs = mine.filter((issue) => issue.pull_request);
   const onMain = articles.some((article) => article.filename === `articles/${today}.json`);
 
-  // 印を見るのは、実際にマージされた PR だけ。main に記事がなくても、投稿後に取り下げた日は知らせない
-  const published = onMain ? [await findArticlePr(gh, today)] : prs.filter((pr) => pr.pull_request.merged_at);
-  if (published.some((pr) => pr?.labels.some((label) => label.name === POSTED_LABEL))) return null;
+  // 印を見るのは、今日の記事を main に入れた PR だけ。投稿後に取り下げた日も、履歴から見つかるので知らせない
+  const published = await findArticlePr(gh, today);
+  if (published?.labels.some((label) => label.name === POSTED_LABEL)) return null;
 
   const reason = await findReason(gh, today, onMain, prs, mine.filter((issue) => !issue.pull_request));
   return [
