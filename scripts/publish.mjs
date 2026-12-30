@@ -1,10 +1,11 @@
 // 記事の PR を確かめ、合格ならマージして Slack に投稿する。publish.yml から動かす。
 // PR の中身は実行せず、データとして読むだけにする。
+import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync } from 'node:fs';
 import { setTimeout as defaultSleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { checkArticle, readReview } from './check.mjs';
-import { BOT_LOGIN, SafeError, checkWebhook, githubApi, listAll, postArticle, publishMode, run, tokyoDate } from './post-slack.mjs';
+import { BOT_LOGIN, SafeError, checkWebhook, githubApi, listAll, postArticle, publishMode, retry, run, tokyoDate } from './post-slack.mjs';
 
 const STATUS = 'article-check';
 const articlePath = (date) => `articles/${date}.json`;
@@ -35,7 +36,7 @@ const isTarget = (pr) =>
   pr.base.ref === 'main' &&
   pr.head.repo?.full_name === pr.base.repo.full_name;
 
-async function merge(gh, prNumber, sha, sleep) {
+async function merge(gh, prNumber, sha, confirm, sleep) {
   for (let attempt = 1; ; attempt++) {
     try {
       return await gh('PUT', `/pulls/${prNumber}/merge`, { sha });
@@ -45,12 +46,13 @@ async function merge(gh, prNumber, sha, sleep) {
       if (pr.merged && pr.head.sha === sha) return;
       if (attempt === 3) throw error;
       await sleep(5000); // 付けたばかりの success が、まだ反映されていないことがある
+      await confirm();
     }
   }
 }
 
-/** レビューのコメントで起動したとき */
-export async function publish({ gh, prNumber, mode, articles, webhookUrl, runUrl, now = new Date(), sleep = defaultSleep, ...rest }) {
+/** レビューのコメントで起動したとき。articles は、main の mainSha の時点の記事 */
+export async function publish({ gh, prNumber, mode, articles, mainSha, webhookUrl, runUrl, now = new Date(), sleep = defaultSleep, ...rest }) {
   const pr = await gh('GET', `/pulls/${prNumber}`);
   if (!isTarget(pr)) return console.log('対象の PR ではないので、何もしない');
   const { sha } = pr.head;
@@ -64,10 +66,15 @@ export async function publish({ gh, prNumber, mode, articles, webhookUrl, runUrl
   }
 
   // 途中で PR が更新されてもずれないように、ファイルの一覧も中身も SHA を指定して読む
-  const { files = [] } = await gh('GET', `/compare/main...${sha}`);
+  const { files = [] } = await gh('GET', `/compare/${mainSha}...${sha}`);
   const blob = files.length === 1 && files[0].status === 'added' ? await gh('GET', `/git/blobs/${files[0].sha}`) : null;
   const content = blob && Buffer.from(blob.content, 'base64').toString('utf8');
   const errors = checkArticle({ author: pr.user.login, files, content, recentArticles: articles, now });
+  // シンボリックリンクなどは、チェックした中身と main で読める中身が変わる
+  const { tree } = await gh('GET', `/git/trees/${sha}?recursive=1`);
+  if (blob && !tree.some((entry) => entry.path === files[0].filename && entry.mode === '100644' && entry.sha === files[0].sha)) {
+    errors.push('記事が通常のファイルではない');
+  }
 
   const setStatus = (state, description) =>
     gh('POST', `/statuses/${sha}`, {
@@ -85,15 +92,35 @@ export async function publish({ gh, prNumber, mode, articles, webhookUrl, runUrl
   if (publishMode(mode) === 'off') return console.log('合格したが、PUBLISH_MODE が off なので公開しない');
   checkWebhook(webhookUrl);
 
-  await setStatus('success', '機械チェックとレビューに合格');
+  // 確認している間に FAIL が届く、PR や main が変わる、のどれかがあれば公開しない
+  const confirm = async () => {
+    const latest = await gh('GET', `/pulls/${prNumber}`);
+    const main = await gh('GET', '/git/ref/heads/main');
+    const same = isTarget(latest) && latest.head.sha === sha && main.object.sha === mainSha;
+    if (!same || (await latestReview(gh, prNumber, sha)) !== 'pass') {
+      throw new SafeError('確認している間に状況が変わったので、公開しない');
+    }
+  };
+  await confirm();
   try {
-    await merge(gh, prNumber, sha, sleep);
+    await setStatus('success', '機械チェックとレビューに合格');
+    await merge(gh, prNumber, sha, confirm, sleep);
   } catch (error) {
-    await setStatus('failure', '合格したが、マージできなかった'); // success を残さない
+    // success を残さない。記事の違反（failure）と区別するため error にする
+    await retry(() => setStatus('error', '合格したが、マージできなかった'), sleep);
     throw error;
   }
   console.log('マージした');
   await postArticle({ gh, webhookUrl, date, article: JSON.parse(content), prNumber, sleep, ...rest });
+}
+
+/** その日の記事を出した Bot の PR。記事をあとから人が直していても、もとの PR までさかのぼる */
+export async function findArticlePr(gh, date) {
+  for (const commit of await gh('GET', `/commits?sha=main&path=${articlePath(date)}&per_page=100`)) {
+    const prs = await gh('GET', `/commits/${commit.sha}/pulls`);
+    const pr = prs.find(({ merged_at, base, user }) => merged_at && base.ref === 'main' && user?.login === BOT_LOGIN);
+    if (pr) return pr;
+  }
 }
 
 /** 日付を指定して手動で動かしたとき。main にある記事の確認と投稿だけをやり直す */
@@ -106,26 +133,25 @@ export async function repost({ gh, date, mode, articles, ...rest }) {
 
   const file = articles.find((article) => article.filename === articlePath(date));
   if (!file) throw new SafeError('その日の記事が main にない');
-  // 記事をあとから人が直していても、二重投稿の印が付く Bot の PR までさかのぼる
-  for (const commit of await gh('GET', `/commits?sha=main&path=${articlePath(date)}&per_page=100`)) {
-    const prs = await gh('GET', `/commits/${commit.sha}/pulls`);
-    const pr = prs.find(({ merged_at, base, user }) => merged_at && base.ref === 'main' && user?.login === BOT_LOGIN);
-    if (pr) return postArticle({ gh, date, article: JSON.parse(file.content), prNumber: pr.number, ...rest });
-  }
-  throw new SafeError('その日の記事を出した Bot の PR が見つからない');
+  const pr = await findArticlePr(gh, date);
+  if (!pr) throw new SafeError('その日の記事を出した Bot の PR が見つからない');
+  await postArticle({ gh, date, article: JSON.parse(file.content), prNumber: pr.number, ...rest });
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   await run(() => {
     const { env } = process;
+    // 環境変数で渡すと実行ログに表示されるので、番号と日付はイベントのファイルから読む
+    const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, 'utf8'));
     const shared = {
       gh: githubApi({ token: env.GITHUB_TOKEN, repo: env.GITHUB_REPOSITORY }),
       mode: env.PUBLISH_MODE,
       articles: readArticles(),
       webhookUrl: env.SLACK_WEBHOOK_URL,
     };
-    if (env.GITHUB_EVENT_NAME === 'workflow_dispatch') return repost({ ...shared, date: env.ARTICLE_DATE });
+    if (env.GITHUB_EVENT_NAME === 'workflow_dispatch') return repost({ ...shared, date: event.inputs.date });
     const runUrl = `${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/actions/runs/${env.GITHUB_RUN_ID}`;
-    return publish({ ...shared, prNumber: Number(env.PR_NUMBER), runUrl });
+    const mainSha = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    return publish({ ...shared, prNumber: event.issue.number, mainSha, runUrl });
   });
 }

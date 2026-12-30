@@ -43,6 +43,18 @@ export async function listAll(gh, path) {
   }
 }
 
+// 一時的な障害に備えて3回まで試す
+export async function retry(action, sleep) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await action();
+    } catch (error) {
+      if (attempt === 3) throw error;
+      await sleep(5000);
+    }
+  }
+}
+
 const oneLine = (text) => text.replace(/[\s\p{Cc}]+/gu, ' ').trim();
 const escapeSlack = (text) => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 
@@ -72,9 +84,12 @@ export const slackText = (date, article) =>
 
 async function pageIsReady(url, headlines, fetch) {
   try {
-    const response = await fetch(url, { signal: AbortSignal.timeout(20_000) });
+    // 一覧やトップへの転送は、記事が開けたことにしない
+    const response = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(20_000) });
     if (!response.ok) return false;
-    const page = oneLine(decodeHtml(await response.text()));
+    // 画面に出ない埋め込みデータの中の見出しは数えない
+    const html = (await response.text()).replace(/<script\b[\s\S]*?<\/script\s*>/gi, ' ');
+    const page = oneLine(decodeHtml(html));
     return headlines.every((headline) => page.includes(headline));
   } catch {
     return false; // つながらないときは、次の回でもう一度確かめる
@@ -116,15 +131,11 @@ export async function postArticle({ gh, webhookUrl, date, article, prNumber, fet
 
   await sendSlack(webhookUrl, slackText(date, article), fetch);
   console.log('Slack に投稿した');
-  // 印がないと次の実行で二重に投稿されるので、少しねばる
-  for (let attempt = 1; ; attempt++) {
-    try {
-      await gh('POST', `/issues/${prNumber}/labels`, { labels: [POSTED_LABEL] });
-      return;
-    } catch {
-      if (attempt === 3) throw new SafeError(`Slack には投稿できたが、PR に ${POSTED_LABEL} を付けられなかった。手で付けること`);
-      await sleep(5000);
-    }
+  // 印がないと、次の実行で二重に投稿される
+  try {
+    await retry(() => gh('POST', `/issues/${prNumber}/labels`, { labels: [POSTED_LABEL] }), sleep);
+  } catch {
+    throw new SafeError(`Slack には投稿できたが、PR に ${POSTED_LABEL} を付けられなかった。手で付けること`);
   }
 }
 

@@ -11,6 +11,7 @@ console.log = () => {};
 
 const NOW = new Date('2027-01-12T00:00:00Z'); // 日本時間 1/12 9:00
 const SHA = 'a1b2c3d4e5'.repeat(4);
+const MAIN_SHA = 'c'.repeat(40);
 const NEW_SHA = 'f'.repeat(40);
 const REPO = 'paravellum/ai-news-content';
 const WEBHOOK = 'https://hooks.slack.com/services/dummy';
@@ -50,8 +51,10 @@ const pull = (over = {}) => ({
 function world(over = {}) {
   const w = { pr: pull(), comments: [comment()], labels: [], article: ARTICLE, status: 200, html: HTML, writes: [], slack: [], time: 0, ...over };
   w.gh = async (method, path, body) => {
+    w.onCall?.(method, path, body);
     if (method !== 'GET') {
       w.writes.push([method, path, body]);
+      if (w.lostReply?.(path, body)) throw new SafeError('書き込みは届いたが、返事が来ない');
       if (path.endsWith('/merge')) {
         if (w.mergeFails) throw new SafeError('405');
         w.pr = { ...w.pr, merged: true, state: 'closed' };
@@ -63,16 +66,19 @@ function world(over = {}) {
     if (route === '/pulls/7') return w.pr;
     if (route === '/issues/7/comments') return w.comments.slice((page - 1) * 100, page * 100);
     if (route === '/issues/7/labels') return w.labels.map((name) => ({ name }));
-    if (route === `/compare/main...${SHA}`) return { files: w.files ?? [{ filename: 'articles/2027-01-12.json', status: 'added', sha: 'blob' }] };
+    if (route === `/compare/${MAIN_SHA}...${SHA}`) return { files: w.files ?? [{ filename: 'articles/2027-01-12.json', status: 'added', sha: 'blob' }] };
     if (route === '/git/blobs/blob') return { content: Buffer.from(JSON.stringify(w.article)).toString('base64') };
+    if (route === `/git/trees/${SHA}`) return { tree: [{ path: 'articles/2027-01-12.json', mode: w.fileMode ?? '100644', sha: 'blob' }] };
+    if (route === '/git/ref/heads/main') return { object: { sha: w.mainSha ?? MAIN_SHA } };
     if (route === '/commits') return w.commits ?? [{ sha: 'fix' }, { sha: 'add' }];
-    if (route === '/commits/fix/pulls') return [{ number: 8, merged_at: 'x', base: { ref: 'main' }, user: { login: 'someone' } }];
-    if (route === '/commits/add/pulls') return [{ number: 7, merged_at: 'x', base: { ref: 'main' }, user: { login: 'paravellum-bot' } }];
+    if (route === '/commits/fix/pulls') return [{ number: 8, merged_at: 'x', base: { ref: 'main' }, user: { login: 'someone' }, labels: [] }];
+    if (route === '/commits/add/pulls') return [{ number: 7, merged_at: 'x', base: { ref: 'main' }, user: { login: 'paravellum-bot' }, labels: w.labels.map((name) => ({ name })) }];
     if (route === '/issues') return w.issues;
     if (route === `/commits/${SHA}/statuses`) return w.statuses ?? [];
     throw new Error(`想定していない読み取り：${path}`);
   };
   w.fetch = async (url, options) => {
+    if (url === PAGE && w.redirect) return options.redirect === 'manual' ? new Response(null, { status: 307 }) : new Response(w.html);
     if (url === PAGE) return new Response(w.html, { status: w.status });
     assert.equal(url, WEBHOOK);
     w.slack.push(JSON.parse(options.body).text);
@@ -80,7 +86,7 @@ function world(over = {}) {
   };
   w.deps = { gh: w.gh, fetch: w.fetch, webhookUrl: WEBHOOK, sleep: async (ms) => { w.time += ms; }, clock: () => w.time };
   w.publish = (options = {}) =>
-    publish({ ...w.deps, prNumber: 7, mode: 'test', articles: [], runUrl: 'https://github.com/run', now: NOW, ...options });
+    publish({ ...w.deps, prNumber: 7, mode: 'test', articles: [], mainSha: MAIN_SHA, runUrl: 'https://github.com/run', now: NOW, ...options });
   w.repost = (options = {}) => repost({ ...w.deps, date: '2027-01-12', mode: 'test', articles: onMain(), ...options });
   w.states = () => w.writes.filter(([, path]) => path === `/statuses/${SHA}`).map(([, , body]) => body.state);
   w.merges = () => w.writes.filter(([, path]) => path.endsWith('/merge'));
@@ -144,9 +150,41 @@ test('PASS のあとに PR が更新されたら公開されない', async () =>
   // 確認の途中で更新され、GitHub がマージを断ったとき
   const w = world({ mergeFails: true });
   await assert.rejects(w.publish(), SafeError);
-  assert.deepEqual(w.states(), ['success', 'failure']); // success を残さない
+  assert.deepEqual(w.states(), ['success', 'error']); // success を残さない
   assert.ok(w.merges().every(([, , body]) => body.sha === SHA));
   assert.equal(w.slack.length, 0);
+});
+
+test('確認の途中で FAIL が届く、PR や main が変わる、のどれかがあれば success も付けない', async () => {
+  for (const change of [
+    (w) => w.comments.push(comment('FAIL')),
+    (w) => { w.pr = pull({ head: { sha: NEW_SHA, repo: { full_name: REPO } } }); },
+    (w) => { w.mainSha = NEW_SHA; },
+  ]) {
+    const w = world();
+    w.onCall = (method, path) => { if (path.startsWith('/git/trees/')) change(w); };
+    await assert.rejects(w.publish(), /状況が変わった/);
+    assert.deepEqual([w.writes, w.slack], [[], []]);
+  }
+  // マージをやり直す間に FAIL が届いたとき
+  const w = world({ mergeFails: true });
+  w.onCall = (method, path) => { if (path.endsWith('/merge')) w.comments.push(comment('FAIL')); };
+  await assert.rejects(w.publish(), /状況が変わった/);
+  assert.equal(w.merges().length, 1);
+  assert.deepEqual(w.states(), ['success', 'error']);
+});
+
+test('書き込みの返事だけが届かなくても、success を残さず、マージ済みなら続ける', async () => {
+  const status = world({ lostReply: (path, body) => body.state === 'success' });
+  await assert.rejects(status.publish(), SafeError);
+  assert.deepEqual(status.states(), ['success', 'error']);
+  assert.equal(status.merges().length, 0);
+
+  const merged = world({ lostReply: (path) => path.endsWith('/merge') });
+  merged.onCall = (method, path) => { if (path.endsWith('/merge')) merged.pr = pull({ merged: true, state: 'closed' }); };
+  await merged.publish();
+  assert.deepEqual(merged.states(), ['success']);
+  assert.equal(merged.slack.length, 1);
 });
 
 test('対象ではない PR では何もしない', async () => {
@@ -172,6 +210,9 @@ test('機械チェックが不合格なら failure と理由が付き、マー�
   const two = world({ files: [{ filename: 'articles/2027-01-12.json', status: 'added', sha: 'blob' }, { filename: 'scripts/check.mjs', status: 'modified', sha: 'x' }] });
   await two.publish();
   assert.deepEqual(two.states(), ['failure']);
+  const link = world({ fileMode: '120000' }); // シンボリックリンク
+  await link.publish();
+  assert.deepEqual([link.states(), link.merges()], [['failure'], []]);
   const repeated = world();
   await repeated.publish({ articles: [{ filename: 'articles/2027-01-11.json', content: JSON.stringify(ARTICLE) }] });
   assert.deepEqual(repeated.states(), ['failure']);
@@ -186,7 +227,7 @@ test('Webhook がなければ、マージする前に止まる', async () => {
 });
 
 test('URL が開けない、見出しがそろわないときは、10分待って投稿せずに失敗する', async () => {
-  for (const over of [{ status: 404 }, { html: '<h1>準備中</h1>' }, { html: HTML.replace('動画', '画像') }]) {
+  for (const over of [{ status: 404 }, { html: '<h1>準備中</h1>' }, { html: HTML.replace('動画', '画像') }, { redirect: true }, { html: `<script>${HTML}</script>` }]) {
     const w = world(over);
     await assert.rejects(w.repost(), SafeError);
     assert.equal(w.time, 10 * 60 * 1000);
@@ -212,6 +253,10 @@ test('slack-posted があれば投稿しない。Slack が断ったら印を付�
   const refused = world({ slackStatus: 500 });
   await assert.rejects(refused.repost(), (error) => error instanceof SafeError && !error.message.includes('hooks.slack.com'));
   assert.deepEqual(refused.writes, []);
+
+  const unlabeled = world({ lostReply: (path) => path.endsWith('/labels') });
+  await assert.rejects(unlabeled.repost(), /手で付ける/);
+  assert.equal(unlabeled.slack.length, 1);
 });
 
 test('手動のやり直しは投稿とラベルだけを行う。人が記事を直していても Bot の PR に印を付ける', async () => {
@@ -269,8 +314,14 @@ test('見張りは、状況に合う理由を1つ選ぶ', async () => {
   assert.match(await watch({ issues: [prItem()], statuses: [{ ...failure, creator: { login: 'someone' } }] }), /理由：レビューは合格したが/);
   assert.match(await watch({ issues: [prItem({ state: 'closed' })] }, { articles: onMain() }), /理由：公開後の投稿に失敗/);
 
-  // 投稿済み、または off なら知らせない
-  assert.equal(await watch({ issues: [prItem({ labels: [{ name: 'slack-posted' }] })] }, { articles: onMain() }), null);
+  assert.match(await watch({ issues: [prItem()], statuses: [{ ...failure, state: 'error' }] }), /理由：レビューは合格したが/); // マージできなかった
+
+  // 投稿済み、または off なら知らせない。マージされていない PR の印は信用しない
+  const labels = [{ name: 'slack-posted' }];
+  assert.equal(await watch({ labels: ['slack-posted'], issues: [prItem()] }, { articles: onMain() }), null);
+  assert.equal(await watch({ issues: [prItem({ labels, pull_request: { merged_at: at('00:30') } })] }), null); // 投稿後に取り下げた
+  assert.match(await watch({ issues: [prItem({ labels })] }, { articles: onMain() }), /理由：公開後の投稿に失敗/);
+  assert.match(await watch({ comments: [], issues: [prItem({ labels, pull_request: { merged_at: null } })] }), /理由：レビューが来ていない/);
   assert.equal(await watch({ issues: [] }, { mode: 'off' }), null);
 
   assert.doesNotMatch(await watch({ issues: [] }), /お休み/);

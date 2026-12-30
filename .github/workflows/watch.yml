@@ -12,6 +12,10 @@ jobs:
   watch:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    # publish.yml と同じ列に並ぶ。公開の途中を「失敗」と見まちがえないため
+    concurrency:
+      group: publish
+      queue: max
     permissions:
       contents: read
       issues: read
@@ -30,3 +34,15 @@ jobs:
           PUBLISH_MODE: ${{ vars.PUBLISH_MODE }}
           CRON: ${{ github.event.schedule }}
         run: node scripts/watch.mjs
+
+      - name: 見張りの失敗を Slack に知らせる
+        if: failure()
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          PUBLISH_MODE: ${{ vars.PUBLISH_MODE }}
+        run: |
+          case "$PUBLISH_MODE" in test | prod) ;; *) exit 0 ;; esac
+          curl --silent --fail --output /dev/null --max-time 30 \
+            --header 'Content-Type: application/json' \
+            --data "{\"text\":\"⚠️ AIの話題が投稿されたかを確認できませんでした\n${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}\"}" \
+            "$SLACK_WEBHOOK_URL"
