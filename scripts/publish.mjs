@@ -1,0 +1,131 @@
+// 記事の PR を確かめ、合格ならマージして Slack に投稿する。publish.yml から動かす。
+// PR の中身は実行せず、データとして読むだけにする。
+import { readdirSync, readFileSync } from 'node:fs';
+import { setTimeout as defaultSleep } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { checkArticle, readReview } from './check.mjs';
+import { BOT_LOGIN, SafeError, checkWebhook, githubApi, listAll, postArticle, publishMode, run, tokyoDate } from './post-slack.mjs';
+
+const STATUS = 'article-check';
+const articlePath = (date) => `articles/${date}.json`;
+
+/** main にある記事。ワークフローが直前にチェックアウトした最新の main から読む */
+export function readArticles(root = new URL('../', import.meta.url)) {
+  let names;
+  try {
+    names = readdirSync(new URL('articles/', root));
+  } catch (error) {
+    if (error.code === 'ENOENT') return []; // まだ1つも記事がない
+    throw error;
+  }
+  return names
+    .filter((name) => name.endsWith('.json'))
+    .map((name) => ({ filename: `articles/${name}`, content: readFileSync(new URL(`articles/${name}`, root), 'utf8') }));
+}
+
+/** 正式なレビューのうち、いちばん新しいものの結果。なければ undefined */
+export async function latestReview(gh, prNumber, headSha) {
+  const comments = await listAll(gh, `/issues/${prNumber}/comments`); // 古い順に届く
+  return comments.map((comment) => readReview(comment, headSha).result).filter((result) => result !== 'invalid').at(-1);
+}
+
+const isTarget = (pr) =>
+  pr.state === 'open' &&
+  pr.user?.login === BOT_LOGIN &&
+  pr.base.ref === 'main' &&
+  pr.head.repo?.full_name === pr.base.repo.full_name;
+
+async function merge(gh, prNumber, sha, sleep) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await gh('PUT', `/pulls/${prNumber}/merge`, { sha });
+    } catch (error) {
+      // 返事が届かなかっただけで、マージは済んでいることがある
+      const pr = await gh('GET', `/pulls/${prNumber}`);
+      if (pr.merged && pr.head.sha === sha) return;
+      if (attempt === 3) throw error;
+      await sleep(5000); // 付けたばかりの success が、まだ反映されていないことがある
+    }
+  }
+}
+
+/** レビューのコメントで起動したとき */
+export async function publish({ gh, prNumber, mode, articles, webhookUrl, runUrl, now = new Date(), sleep = defaultSleep, ...rest }) {
+  const pr = await gh('GET', `/pulls/${prNumber}`);
+  if (!isTarget(pr)) return console.log('対象の PR ではないので、何もしない');
+  const { sha } = pr.head;
+
+  const review = await latestReview(gh, prNumber, sha);
+  if (review !== 'pass') return console.log('最新の版への正式な合格がないので、公開しない');
+
+  const date = tokyoDate(now);
+  if (articles.some((article) => article.filename === articlePath(date))) {
+    return console.log('今日の記事はもう main にあるので、公開しない');
+  }
+
+  // 途中で PR が更新されてもずれないように、ファイルの一覧も中身も SHA を指定して読む
+  const { files = [] } = await gh('GET', `/compare/main...${sha}`);
+  const blob = files.length === 1 && files[0].status === 'added' ? await gh('GET', `/git/blobs/${files[0].sha}`) : null;
+  const content = blob && Buffer.from(blob.content, 'base64').toString('utf8');
+  const errors = checkArticle({ author: pr.user.login, files, content, recentArticles: articles, now });
+
+  const setStatus = (state, description) =>
+    gh('POST', `/statuses/${sha}`, {
+      state,
+      context: STATUS,
+      description: [...description].slice(0, 140).join(''), // GitHub の上限
+      target_url: runUrl,
+    });
+
+  if (errors.length) {
+    console.log(`機械チェックで不合格：\n${errors.join('\n')}`);
+    return setStatus('failure', errors.join('／'));
+  }
+  // success を付けると Bot が自分でマージできるので、公開すると決まるまで付けない
+  if (publishMode(mode) === 'off') return console.log('合格したが、PUBLISH_MODE が off なので公開しない');
+  checkWebhook(webhookUrl);
+
+  await setStatus('success', '機械チェックとレビューに合格');
+  try {
+    await merge(gh, prNumber, sha, sleep);
+  } catch (error) {
+    await setStatus('failure', '合格したが、マージできなかった'); // success を残さない
+    throw error;
+  }
+  console.log('マージした');
+  await postArticle({ gh, webhookUrl, date, article: JSON.parse(content), prNumber, sleep, ...rest });
+}
+
+/** 日付を指定して手動で動かしたとき。main にある記事の確認と投稿だけをやり直す */
+export async function repost({ gh, date, mode, articles, ...rest }) {
+  const parsed = /^\d{4}-\d{2}-\d{2}$/.test(date) ? new Date(`${date}T00:00:00Z`) : new Date(NaN);
+  if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== date) {
+    throw new SafeError('日付が YYYY-MM-DD の形ではない');
+  }
+  if (publishMode(mode) === 'off') return console.log('PUBLISH_MODE が off なので投稿しない');
+
+  const file = articles.find((article) => article.filename === articlePath(date));
+  if (!file) throw new SafeError('その日の記事が main にない');
+  // 記事をあとから人が直していても、二重投稿の印が付く Bot の PR までさかのぼる
+  for (const commit of await gh('GET', `/commits?sha=main&path=${articlePath(date)}&per_page=100`)) {
+    const prs = await gh('GET', `/commits/${commit.sha}/pulls`);
+    const pr = prs.find(({ merged_at, base, user }) => merged_at && base.ref === 'main' && user?.login === BOT_LOGIN);
+    if (pr) return postArticle({ gh, date, article: JSON.parse(file.content), prNumber: pr.number, ...rest });
+  }
+  throw new SafeError('その日の記事を出した Bot の PR が見つからない');
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  await run(() => {
+    const { env } = process;
+    const shared = {
+      gh: githubApi({ token: env.GITHUB_TOKEN, repo: env.GITHUB_REPOSITORY }),
+      mode: env.PUBLISH_MODE,
+      articles: readArticles(),
+      webhookUrl: env.SLACK_WEBHOOK_URL,
+    };
+    if (env.GITHUB_EVENT_NAME === 'workflow_dispatch') return repost({ ...shared, date: env.ARTICLE_DATE });
+    const runUrl = `${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/actions/runs/${env.GITHUB_RUN_ID}`;
+    return publish({ ...shared, prNumber: Number(env.PR_NUMBER), runUrl });
+  });
+}

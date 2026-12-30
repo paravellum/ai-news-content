@@ -1,0 +1,67 @@
+# レビューのコメントで動き、確認 → マージ → Slack 投稿を行う。
+# 変数 PUBLISH_MODE が test か prod のときだけ公開する。それ以外は公開しない。
+name: publish
+
+on:
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      date:
+        description: Slack への投稿だけをやり直す記事の日付（YYYY-MM-DD）
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  publish:
+    # ここは関係のない起動をふるい落とすだけ。正式な確認は、API で取り直して scripts/publish.mjs で行う
+    if: >-
+      github.ref == 'refs/heads/main' && (
+        github.event_name == 'workflow_dispatch' || (
+          github.event.issue.pull_request &&
+          github.event.issue.user.login == 'paravellum-bot' &&
+          github.event.comment.user.login == 'tanno-shota' &&
+          startsWith(github.event.comment.body, 'AI-NEWS-REVIEW: ')
+        )
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    # 同時に動くのは1つだけ。queue: max で、待っている実行が新しい実行に置き換えられないようにする
+    concurrency:
+      group: publish
+      queue: max
+    permissions:
+      contents: write # マージ
+      pull-requests: write # コメントの読み取り、マージ、ラベル
+      statuses: write # article-check
+    steps:
+      # PR ではなく、必ず最新の main を使う
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: 確認して公開する
+        timeout-minutes: 18 # ジョブごと時間切れになると、下の通知が動かない
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          PUBLISH_MODE: ${{ vars.PUBLISH_MODE }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          ARTICLE_DATE: ${{ inputs.date }}
+        run: node scripts/publish.mjs
+
+      # チェックアウトの失敗も知らせられるように、スクリプトを使わず決まった文だけを送る
+      - name: 失敗を Slack に知らせる
+        if: failure()
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          PUBLISH_MODE: ${{ vars.PUBLISH_MODE }}
+        run: |
+          case "$PUBLISH_MODE" in test | prod) ;; *) exit 0 ;; esac
+          curl --silent --fail --output /dev/null --max-time 30 \
+            --header 'Content-Type: application/json' \
+            --data "{\"text\":\"⚠️ AIの話題の公開が途中で失敗しました\n${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}\"}" \
+            "$SLACK_WEBHOOK_URL"
